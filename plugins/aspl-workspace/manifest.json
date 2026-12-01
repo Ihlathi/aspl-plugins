@@ -1,0 +1,8 @@
+{
+  "id": "aspl-workspace",
+  "version": "0.1.0",
+  "name": "ASPL Workspace",
+  "renderer": "renderer.js",
+  "styles": ["styles.css"],
+  "windows": ["hub.html"]
+}
