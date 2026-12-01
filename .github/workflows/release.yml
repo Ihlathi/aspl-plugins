@@ -1,0 +1,75 @@
+name: Release plugins
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Select release source
+        run: |
+          if [[ "$TAG" != v* ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo "Expected a valid tag beginning with v." >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git switch --detach "refs/tags/$TAG"
+          fi
+      - name: Install and build plugins
+        run: bash scripts/build-plugins.sh
+      - name: Run tests
+        run: node --test
+      - name: Read current registry from main
+        run: |
+          git fetch origin main
+          if ! git diff --quiet HEAD FETCH_HEAD -- ':(glob)plugins/*/manifest.json'; then
+            echo "Release manifests differ from main. Release a tag with the current manifests." >&2
+            exit 1
+          fi
+          git worktree add --detach "$RUNNER_TEMP/registry-main" FETCH_HEAD
+          cp "$RUNNER_TEMP/registry-main/registry.json" registry.json
+      - name: Package plugins and write registry
+        run: node scripts/build-registry.mjs --write --tag "$TAG" --repo "$GITHUB_REPOSITORY" --out dist
+      - name: Create or update GitHub Release
+        run: |
+          if ! gh release view "$TAG" >/dev/null; then
+            gh release create "$TAG" --target "$(git rev-parse HEAD)" --generate-notes
+          fi
+          shopt -s nullglob
+          gh release upload "$TAG" registry.json dist/*.zip --clobber
+      - name: Push registry to main
+        working-directory: ${{ runner.temp }}/registry-main
+        run: |
+          cp "$GITHUB_WORKSPACE/registry.json" registry.json
+          git add registry.json
+          if git diff --cached --quiet; then
+            echo "Registry is already up to date on main."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore: update plugin registry for $TAG"
+          git push origin HEAD:refs/heads/main
