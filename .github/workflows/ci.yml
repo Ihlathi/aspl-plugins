@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install and build plugins
+        run: bash scripts/build-plugins.sh
+      - name: Validate manifests and registry
+        run: node scripts/build-registry.mjs --check
+      - name: Run tests
+        run: node --test
