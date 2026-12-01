@@ -1,7 +1,13 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-01T21:44:43.285Z",
+  "updatedAt": "2026-12-01T21:50:14.870Z",
   "plugins": [
+    {
+      "id": "aspl-ssh",
+      "name": "ASPL SSH",
+      "version": "0.1.0",
+      "dependencies": []
+    },
     {
       "id": "aspl-workspace",
       "name": "ASPL Workspace",

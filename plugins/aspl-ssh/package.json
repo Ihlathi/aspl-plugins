@@ -1,0 +1,13 @@
+{
+  "name": "aspl-ssh",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "npm run build && node --test ../../test/ssh.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "ssh2": "1.17.0"
+  }
+}
