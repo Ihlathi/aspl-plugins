@@ -1,0 +1,6 @@
+{
+  "id": "aspl-ssh",
+  "version": "0.1.0",
+  "name": "ASPL SSH",
+  "main": "main.js"
+}
