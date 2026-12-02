@@ -3,6 +3,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
+function defaultSavePath(name) {
+  const safe = String(name ?? "").trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/^[. ]+|[. ]+$/g, "");
+  const folder = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(safe) ? "_" + safe : safe;
+  return path.join(os.homedir(), "Documents", "log-manager", folder || "Robot");
+}
+
 function normalizeProfile(profile) {
   if (!profile || typeof profile.id !== "string" || !profile.id.trim() ||
       !["roborio", "custom"].includes(profile.type)) {
@@ -10,8 +16,11 @@ function normalizeProfile(profile) {
   }
 
   const isRio = profile.type === "roborio";
+  const name = profile.name?.trim() || (isRio ? "roboRIO" : "Custom SSH Host");
+  const defaultPath = defaultSavePath(name);
+  const useDefaultSavePath = profile.useDefaultSavePath ?? (!profile.savePath || profile.savePath === defaultPath);
   const robotPath = profile.robotPath ?? (isRio ? "/home/lvuser/akitlogs" : "/home/robot/logs");
-  const savePath = profile.savePath ?? path.join(os.homedir(), "Documents", "AdvantageScope Logs");
+  const savePath = useDefaultSavePath === true ? defaultPath : profile.savePath;
   if (typeof robotPath !== "string" || !path.posix.isAbsolute(robotPath) || robotPath.includes("\0")) {
     throw new Error("Enter an absolute remote path, such as /home/robot/logs.");
   }
@@ -28,11 +37,13 @@ function normalizeProfile(profile) {
   const base = {
     id: profile.id,
     type: profile.type,
-    name: profile.name?.trim() || (isRio ? "roboRIO" : "Custom SSH Host"),
+    name,
     robotPath: path.posix.resolve(robotPath),
     savePath: path.resolve(savePath),
+    useDefaultSavePath: useDefaultSavePath === true,
     extensions: [...new Set(extensions.map((ext) => ext.toLowerCase()))],
-    deleteAfterSync: profile.deleteAfterSync === true
+    deleteAfterSync: profile.deleteAfterSync === true,
+    autoDownload: profile.autoDownload === true
   };
 
   if (isRio) {
@@ -66,11 +77,12 @@ function normalizeProfile(profile) {
 }
 
 function normalizeConfig(next) {
-  if (!Array.isArray(next?.profiles) || !next.profiles.length) throw new Error("At least one log profile is required.");
+  if (!Array.isArray(next?.profiles)) throw new Error("Log profiles must be a list.");
   const profiles = next.profiles.map(normalizeProfile);
   if (new Set(profiles.map(({ id }) => id)).size !== profiles.length) throw new Error("Log profile IDs must be unique.");
-  if (!profiles.some(({ id }) => id === next.activeProfileId)) throw new Error("Choose an existing log profile.");
-  return { activeProfileId: next.activeProfileId, profiles };
+  const activeProfileId = profiles.length ? next.activeProfileId : null;
+  if (profiles.length && !profiles.some(({ id }) => id === activeProfileId)) throw new Error("Choose an existing log profile.");
+  return { activeProfileId, profiles };
 }
 
 function writeConfig(file, config) {
@@ -85,7 +97,7 @@ function writeConfig(file, config) {
 }
 
 function readConfig(file, pluginDir, log) {
-  const fallback = { activeProfileId: "roborio", profiles: [normalizeProfile({ id: "roborio", type: "roborio" })] };
+  let fallback = { activeProfileId: null, profiles: [] };
   try {
     return normalizeConfig(JSON.parse(fs.readFileSync(file, "utf8")));
   } catch (error) {
@@ -99,13 +111,15 @@ function readConfig(file, pluginDir, log) {
     try {
       const legacyPath = path.resolve(pluginDir, "..", "rio-log-manager", "settings.json");
       const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
-      fallback.profiles[0] = normalizeProfile({
-        id: "roborio",
-        type: "roborio",
-        hostOverride: legacy.rio_ip,
-        robotPath: legacy.robot_path,
-        savePath: legacy.save_path
-      });
+      if (typeof legacy.rio_ip === "string" && legacy.rio_ip.trim()) {
+        fallback = normalizeConfig({
+          activeProfileId: "roborio",
+          profiles: [{
+            id: "roborio", type: "roborio", hostOverride: legacy.rio_ip,
+            robotPath: legacy.robot_path, savePath: legacy.save_path
+          }]
+        });
+      }
     } catch (error) {
       if (error.code !== "ENOENT") log("Could not import legacy Log Manager settings: " + error.message);
     }
@@ -128,4 +142,4 @@ function rioHosts({ teamNumber, hostOverride }) {
   return hosts;
 }
 
-module.exports = { normalizeConfig, readConfig, writeConfig, rioHosts };
+module.exports = { defaultSavePath, normalizeProfile, normalizeConfig, readConfig, writeConfig, rioHosts };

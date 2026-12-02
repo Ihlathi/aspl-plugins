@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -20,7 +20,7 @@ async function fixture(t, { beforeInitialize } = {}) {
   t.mock.method(os, "homedir", () => home);
   const handlers = new Map();
   const outputs = new EventEmitter();
-  const calls = { probe: [], connect: [], commands: [], messages: [], open: [], fallback: [], reveal: [], pick: [] };
+  const calls = { probe: [], connect: [], commands: [], messages: [], open: [], fallback: [], reveal: [], pick: [], newWindow: [] };
   const remote = new Map([["match.wpilog", "robot log"], ["capture.mcap", "capture"], ["note.txt", "note"]]);
   const app = new EventEmitter();
   let entered;
@@ -28,6 +28,9 @@ async function fixture(t, { beforeInitialize } = {}) {
   let stall = false;
   let failConnect = false;
   let forward = true;
+  let liveSession;
+  let nextHub;
+  let hubPortReady = false;
   let downloads = 0;
   let closes = 0;
   const removed = [];
@@ -46,7 +49,7 @@ async function fixture(t, { beforeInitialize } = {}) {
 
   function session() {
     let connected = true;
-    return {
+    const connection = {
       isConnected: () => connected,
       close() {
         if (connected) closes++;
@@ -84,6 +87,8 @@ async function fixture(t, { beforeInitialize } = {}) {
         remote.delete(posix.basename(file));
       }
     };
+    liveSession = connection;
+    return connection;
   }
 
   const pluginDir = join(home, ".aspl", "plugins", "log-manager");
@@ -99,10 +104,31 @@ async function fixture(t, { beforeInitialize } = {}) {
       outputs.emit(channel, data);
     },
     sendToApp(window, name, data) {
+      if (window === nextHub && !hubPortReady) return false;
       calls.open.push({ window, name, data });
       return forward;
     },
     BrowserWindow: { fromWebContents(sender) { assert.equal(sender, event.sender); return win; } },
+    Menu: {
+      getApplicationMenu: () => ({ items: [{ label: "&File", submenu: { items: [{
+        label: "New &Window", click(_event, source) {
+          calls.newWindow.push(source);
+          function create(id, page) {
+            const window = Object.assign(new EventEmitter(), { id, isDestroyed: () => false });
+            window.webContents = Object.assign(new EventEmitter(), { getURL: () => "file:///app/" + page });
+            app.emit("browser-window-created", {}, window);
+            return window;
+          }
+          const auxiliary = create(3, "preferences.html");
+          nextHub = create(4, "hub.html");
+          setImmediate(() => {
+            auxiliary.webContents.emit("did-finish-load");
+            nextHub.webContents.emit("did-finish-load");
+            hubPortReady = true;
+          });
+        }
+      }] } }] })
+    },
     dialog: { async showOpenDialog(window, options) {
       calls.pick.push({ window, options });
       return { canceled: false, filePaths: [join(home, "selected")] };
@@ -121,39 +147,65 @@ async function fixture(t, { beforeInitialize } = {}) {
     get closes() { return closes; },
     useFallback() { forward = false; },
     setOffline(offline) { failConnect = offline; },
+    disconnect() { liveSession?.close(); },
+    get newHub() { return nextHub; },
     stallDownload() {
       entered = new Promise((resolve) => { readyForCancel = resolve; });
       stall = true;
       return entered;
     },
-    async change(overrides) {
+    async change(overrides = {}) {
       const config = await invoke("get-config");
+      const profile = config.profiles[0] ?? { id: "roborio", type: "roborio" };
+      const paths = overrides.savePath !== undefined ? { useDefaultSavePath: false } : {};
       return (await invoke("save-config", {
-        activeProfileId: config.activeProfileId,
-        profiles: [{ ...config.profiles[0], ...overrides }]
+        activeProfileId: profile.id,
+        profiles: [{ ...profile, ...paths, ...overrides }]
       })).profiles[0];
     }
   };
 }
 
-test("defaults to FRC, persists team settings, and probes USB, radio, and mDNS", async (t) => {
+test("first launch starts empty and persists an empty config after deleting the last profile", async (t) => {
   const f = await fixture(t);
-  const config = await f.invoke("get-config");
-  assert.deepEqual(config, {
-    activeProfileId: "roborio",
-    profiles: [{
-      id: "roborio", type: "roborio", name: "roboRIO", teamNumber: "", hostOverride: "",
-      robotPath: "/home/lvuser/akitlogs", savePath: join(f.home, "Documents", "AdvantageScope Logs"),
-      extensions: [".wpilog"], deleteAfterSync: false
-    }]
+  const config = { activeProfileId: null, profiles: [] };
+  const file = join(f.home, ".aspl/config/log-manager.json");
+  assert.deepEqual(await f.invoke("get-config"), config);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), config);
+  assert.equal((await f.invoke("get-status")).profileId, null);
+  await assert.rejects(f.invoke("list-remote"), /Add a robot profile/);
+  assert.equal(f.calls.probe.length, 0);
+  await f.change();
+  await f.invoke("list-remote");
+  assert.deepEqual(await f.invoke("save-config", config), config);
+  assert.equal(f.closes, 1);
+  assert.equal((await f.invoke("get-status")).configured, false);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), config);
+});
+
+test("named roboRIO profiles derive a safe Documents path and keep custom locations on rename", async (t) => {
+  const f = await fixture(t);
+  const name = "Terra / FRC: 619";
+  const expectedPath = join(f.home, "Documents", "log-manager", "Terra _ FRC_ 619");
+  assert.equal(await f.invoke("default-save-path", name), expectedPath);
+  assert.equal(await f.invoke("default-save-path", "../"), join(f.home, "Documents", "log-manager", "_"));
+  const profile = await f.change({ name, teamNumber: "0619", deleteAfterSync: true });
+  assert.deepEqual(profile, {
+    id: "roborio", type: "roborio", name, teamNumber: "619", hostOverride: "",
+    robotPath: "/home/lvuser/akitlogs", savePath: expectedPath,
+    extensions: [".wpilog"], deleteAfterSync: true, autoDownload: false, useDefaultSavePath: true
   });
-  const profile = await f.change({ teamNumber: "0619" });
-  const files = await f.invoke("list-remote");
-  assert.deepEqual(files, [{ name: "match.wpilog", size: 9, mtime: mtime * 1000 }]);
-  assert.deepEqual(f.calls.probe.at(-1).hosts, ["172.22.11.2", "10.6.19.2", "roborio-619-frc.local"]);
-  const { username, password, port } = f.calls.probe.at(-1).options;
+  assert.deepEqual(await f.invoke("list-remote"), [{ name: "match.wpilog", size: 9, mtime: mtime * 1000, synced: false }]);
+  assert.deepEqual(f.calls.probe[0].hosts, ["172.22.11.2", "10.6.19.2", "roborio-619-frc.local"]);
+  const { username, password, port } = f.calls.probe[0].options;
   assert.deepEqual({ username, password, port }, { username: "lvuser", password: "", port: 22 });
-  assert.deepEqual(JSON.parse(await readFile(join(f.home, ".aspl/config/log-manager.json"), "utf8")).profiles[0], profile);
+  assert.equal((await f.change({ name: "Practice Robot" })).savePath,
+    join(f.home, "Documents", "log-manager", "Practice Robot"));
+  await f.change({ savePath: join(f.home, "custom") });
+  const renamed = await f.change({ name: "Competition Robot" });
+  assert.equal(renamed.savePath, join(f.home, "custom"));
+  assert.equal(f.calls.probe.length, 1);
+  assert.deepEqual(JSON.parse(await readFile(join(f.home, ".aspl/config/log-manager.json"), "utf8")).profiles[0], renamed);
 });
 
 test("imports legacy paths and connects directly to an explicit roboRIO override", async (t) => {
@@ -176,6 +228,7 @@ test("imports legacy paths and connects directly to an explicit roboRIO override
 
 test("switches to a custom SSH profile and filters local and remote extensions", async (t) => {
   const f = await fixture(t);
+  await f.change();
   const { profiles } = await f.invoke("get-config");
   const { revision } = await f.invoke("get-status");
   await f.invoke("list-remote");
@@ -213,7 +266,7 @@ test("rejects invalid filenames and local symlinks across delete, open, reveal, 
   await f.change({ savePath: f.home, extensions: ["*"] });
   for (const name of ["../outside.wpilog", "..\\outside.wpilog", "/var/log/test", "C:stream", "a\0b", ".."]) {
     for (const method of ["delete-local", "delete-remote", "open-in-ascope", "reveal"]) {
-      await assert.rejects(f.invoke(method, name), /Invalid log filename/);
+      await assert.rejects(f.invoke(method, method === "open-in-ascope" ? { filename: name } : name), /Invalid log filename/);
     }
     await assert.rejects(f.invoke("sync", { selectedFiles: [name] }), /Invalid log filename/);
   }
@@ -222,7 +275,7 @@ test("rejects invalid filenames and local symlinks across delete, open, reveal, 
   await f.change({ savePath: join(f.home, "logs") });
   await symlink(join(f.home, "outside"), join(f.home, "logs", "match.wpilog"));
   for (const method of ["delete-local", "open-in-ascope", "reveal"]) {
-    await assert.rejects(f.invoke(method, "match.wpilog"), /regular file/);
+    await assert.rejects(f.invoke(method, method === "open-in-ascope" ? { filename: "match.wpilog" } : "match.wpilog"), /regular file/);
   }
   await assert.rejects(f.invoke("sync", { selectedFiles: ["match.wpilog"] }), /regular file/);
   assert.equal(await readFile(join(f.home, "outside"), "utf8"), "keep");
@@ -281,20 +334,75 @@ test("forwards open and merge to AdvantageScope and falls back to open-file", as
   await f.change({ savePath: f.home });
   const file = join(f.home, "match.wpilog");
   await writeFile(file, "local");
-  await f.invoke("open-in-ascope", "match.wpilog", false);
-  await f.invoke("open-in-ascope", "match.wpilog", true);
+  await f.invoke("open-in-ascope", { filename: "match.wpilog", merge: false });
+  await f.invoke("open-in-ascope", { filename: "match.wpilog", merge: true });
   assert.deepEqual(f.calls.open, [false, true].map((merge) => ({
     window: win, name: "open-files", data: { files: [file], merge }
   })));
   f.useFallback();
-  await f.invoke("open-in-ascope", "match.wpilog", false);
+  await f.invoke("open-in-ascope", { filename: "match.wpilog", merge: false });
   await f.invoke("reveal", "match.wpilog");
   assert.deepEqual(f.calls.fallback, [file]);
   assert.deepEqual(f.calls.reveal, [file]);
 });
 
+test("opens a fresh native hub and waits for its message port before opening a log", async (t) => {
+  const f = await fixture(t);
+  await f.change({ savePath: f.home });
+  const filename = "match.wpilog";
+  const file = join(f.home, filename);
+  await writeFile(file, "local");
+  await f.invoke("open-in-ascope", { filename, newWindow: true, merge: true });
+  assert.deepEqual(f.calls.newWindow, [win]);
+  assert.deepEqual(f.calls.open, [{ window: f.newHub, name: "open-files", data: { files: [file], merge: false } }]);
+  assert.deepEqual(f.calls.fallback, []);
+  assert.equal(f.app.listenerCount("browser-window-created"), 0);
+  assert.equal(f.newHub.webContents.listenerCount("did-finish-load"), 0);
+});
+
+test("tests an unsaved connection, reports the host and latency, and closes the test session", async (t) => {
+  const f = await fixture(t);
+  const result = await f.invoke("test-connection", {
+    id: "draft", type: "custom", name: "Coprocessor", host: "coprocessor.local", username: "robot"
+  });
+  assert.equal(result.host, "coprocessor.local");
+  assert.ok(result.latencyMs >= 0);
+  assert.equal(f.closes, 1);
+  assert.equal((await f.invoke("get-status")).connected, false);
+  assert.deepEqual((await f.invoke("get-config")).profiles, []);
+});
+
+test("auto-download checks name and size once per connection and only deletes downloaded files", async (t) => {
+  const f = await fixture(t);
+  await writeFile(join(f.home, "match.wpilog"), "local log");
+  f.remote.set("practice.wpilog", "practice data");
+  const result = once(f.outputs, "log-manager:auto-sync");
+  await f.change({ savePath: f.home, autoDownload: true, deleteAfterSync: true });
+  const list = await f.invoke("list-remote");
+  assert.equal(list.find(({ name }) => name === "match.wpilog").synced, true);
+  assert.deepEqual((await result)[0].result, { count: 1, skipped: 1, retained: 0, cancelled: false });
+  assert.equal(await readFile(join(f.home, "match.wpilog"), "utf8"), "local log");
+  assert.equal(await readFile(join(f.home, "practice.wpilog"), "utf8"), "practice data");
+  assert.deepEqual(f.removed, ["/home/lvuser/akitlogs/practice.wpilog"]);
+  assert.equal(f.downloads, 1);
+
+  f.remote.set("later.wpilog", "new after connection");
+  await f.change({ name: "Scrimmage" });
+  await f.invoke("list-remote");
+  assert.equal(f.calls.probe.length, 1);
+  assert.equal(f.downloads, 1);
+
+  f.disconnect();
+  const reconnect = once(f.outputs, "log-manager:auto-sync");
+  await f.invoke("list-remote");
+  assert.equal((await reconnect)[0].result.count, 1);
+  assert.equal(f.downloads, 2);
+  assert.deepEqual(f.removed, ["/home/lvuser/akitlogs/practice.wpilog", "/home/lvuser/akitlogs/later.wpilog"]);
+});
+
 test("background monitor reuses the session, publishes disk and new log status, and cleans up on quit", async (t) => {
   const f = await fixture(t);
+  await f.change();
   const status = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("Storage status timed out")), 2000);
     function receive(next) {
@@ -320,6 +428,7 @@ test("background monitor backs off when offline and reconnects when the robot re
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const f = await fixture(t);
   f.setOffline(true);
+  await f.change();
   t.mock.timers.tick(0);
   await tick();
   assert.equal(f.calls.probe.length, 1);

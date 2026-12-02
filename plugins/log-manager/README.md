@@ -1,32 +1,30 @@
 # Log Manager
 
-Log Manager pulls logs from a roboRIO or Linux robot over SSH and SFTP. It adds a **Logs** view and a connection and disk-usage indicator to the AdvantageScope hub.
+Log Manager pulls logs from FRC roboRIOs, Linux robots, and coprocessors over SSH and SFTP. It adds a **Logs** view and a live connection and disk-usage indicator to the AdvantageScope hub.
 
 ## Install
 
-Install `aspl-workspace`, `aspl-ssh`, and `log-manager` into your ASPL plugins directory (`~/.aspl/plugins/`). Restart AdvantageScope. Log Manager has no npm dependencies.
+Install `aspl-workspace`, `aspl-ssh`, and `log-manager` in `~/.aspl/plugins/` and restart AdvantageScope. Log Manager has no npm dependencies.
 
-## roboRIO
+## Add a robot
 
-1. Open **Logs → Settings** and enter your FRC team number. The default remote folder is `/home/lvuser/akitlogs`, and logs are saved to `Documents/AdvantageScope Logs`.
-2. Log Manager probes USB (`172.22.11.2`), the team IP (`10.TE.AM.2`), and `roborio-<team>-frc.local`. A USB connection can work without a team number. The default SSH login is `lvuser` with an empty password.
-3. Click **Sync Logs** to copy new or changed `.wpilog` files, or **Pull** for one file on the **Remote** tab. In **Local**, click **Open** or **Merge** to load the log in AdvantageScope.
+Open **Logs** and choose **Custom SSH Host** or **FRC roboRIO**. You can add more targets from **+ New Profile…** in the header dropdown or from Settings.
 
-## Linux robot or coprocessor
+- **FRC roboRIO** uses `lvuser` with an empty password. Enter your FRC team number to probe USB (`172.22.11.2`), the team IP (`10.TE.AM.2`), and `roborio-<team>-frc.local`. A USB connection works without a team number. Enter a host override to use a specific address.
+- **Custom SSH Host** supports password or private-key authentication. Use **Browse** to select a private key. The default filters include `.wpilog`, `.mcap`, and `.rlog`.
 
-In **Settings**, choose **New Custom SSH Host**. Name the profile, enter the host and SSH user, and choose password or private-key authentication. Password authentication supports an empty password. **Browse** can select a private key and a local save folder. Set the remote folder and use the default filters (`.wpilog`, `.mcap`, `.rlog`), enter comma-separated extensions, or enter `*` to include all regular files. AdvantageScope handles opening and merging the log formats supported by the installed version.
+Both profile types have editable connection details, remote paths, save locations, and file extensions. Use comma-separated extensions or `*` for all regular files. **Test Connection** checks the draft SSH settings and reports the host and connection time. The default local folder is `Documents/log-manager/<profile name>`. Renaming a profile updates its default path. Use **Browse** or enter another path to keep a custom location across renames. Existing downloads stay in the folder where they were saved.
 
-Use the profile selector in the Logs header to switch robots. Give robots separate save folders if they can generate different logs with the same filename. Sync updates a changed log with the same name in the selected save folder.
+## Sync and open logs
 
-## Sync and settings
+- **Sync Logs** copies new or changed files. **Remote → Pull** downloads an individual file. A **Local** marker on a remote row means the local folder has a file with the same name and size.
+- Enable **Auto-download logs when connected** to pull missing files once per SSH connection. It skips matching names and sizes, even if their modification times differ. Each reconnect checks again.
+- Enable **Delete remote logs after successful sync** on either profile type to remove newly downloaded files from the robot. Files that change during the transfer stay on the robot. **Cancel** stops a transfer and keeps completed files.
+- Double-click a local row or click **Open** to load it in AdvantageScope. On macOS, hold **Cmd** while opening or double-clicking to open in a new window. On Windows and Linux, hold **Ctrl**.
+- Right-click a row or click **⋯** for actions such as **Open in New Window**, **Merge into Current**, **Reveal**, and **Delete**. File and profile deletions prompt for confirmation.
 
-- The workspace badge counts remote logs that are new or changed relative to the local folder. The bottom pill opens **Logs** and shows the active target's connection and disk use.
-- **Cancel** stops the current download. Files already copied remain available in **Local**. The **Activity** tab shows recent results and errors.
-- Remote deletion is off by default. Custom profiles can enable **Delete remote logs after successful sync**. Log Manager retains robot files that change during the download. To manually delete a file, click **Delete**, then **Confirm Delete** on that row.
-- Profiles are stored in `~/.aspl/config/log-manager.json`. Passwords and private-key passphrases are stored in this local file. Keep it private. Log Manager uses the SSH dependency's default host-key behavior.
-- To specify a roboRIO address manually, set its `hostOverride` in the config with AdvantageScope closed. The same file can set a roboRIO profile's extensions or `deleteAfterSync` when needed.
-- On first run, a sibling `rio-log-manager/settings.json` is imported if present. Its IP becomes the host override, and its remote and local paths carry over.
+Configuration is stored in `~/.aspl/config/log-manager.json`. Keep this file private because it can contain passwords and passphrases. SSH uses the host-key behavior provided by `aspl-ssh`. On first run, a sibling `rio-log-manager/settings.json` with a configured IP can supply a legacy profile.
 
 ## Development
 
-From the repository root, run `node --test test/log-manager.test.mjs` to test with mocked SSH sessions and workspace APIs.
+From the repository root, run `node --test test/log-manager.test.mjs` to test with mocked SSH sessions, native menus, and workspace APIs.

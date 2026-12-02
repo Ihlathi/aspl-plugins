@@ -1,7 +1,8 @@
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { normalizeConfig, readConfig, writeConfig, rioHosts } = require("./config");
+const { defaultSavePath, normalizeProfile, normalizeConfig, readConfig, writeConfig, rioHosts } = require("./config");
+const { openInNewHub } = require("./hub-window");
 
 const prefix = "log-manager:";
 const monitorInterval = 5000;
@@ -25,8 +26,16 @@ function filePath(root, name, paths = path) {
   return fullPath;
 }
 
-function matches(local, remote) {
-  return local?.size === remote.size && Math.floor(local.mtime / 1000) === Math.floor(remote.mtime / 1000);
+function markSynced(remote, local) {
+  const sizes = new Map(local.map(({ name, size }) => [name, size]));
+  return remote.map((file) => ({ ...file, synced: sizes.get(file.name) === file.size }));
+}
+
+function connectionSettings(profile) {
+  if (!profile) return null;
+  const { id, type, teamNumber, hostOverride, host, port, username, authMode, privateKeyPath, passphrase, password } = profile;
+  return JSON.stringify([id, type, ...(type === "roborio" ? [teamNumber, hostOverride]
+    : [host, port, username, authMode, ...(authMode === "key" ? [privateKeyPath, passphrase] : [password])])]);
 }
 
 async function localFile(fullPath) {
@@ -67,14 +76,14 @@ function storageFromDf(stdout) {
 }
 
 async function abortable(promise, signal) {
-  signal.throwIfAborted();
   let abort;
   const cancellation = new Promise((_, reject) => {
     abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
   });
   try {
-    return await Promise.race([promise, cancellation]);
+    return await Promise.race([cancellation, promise]);
   } finally {
     signal.removeEventListener("abort", abort);
   }
@@ -89,20 +98,25 @@ module.exports = function initialize(ctx) {
   let disposed = false;
   let operation = null;
   let monitorTimer;
+  const lifetime = new AbortController();
   const activeProfile = () => config.profiles.find(({ id }) => id === config.activeProfileId);
+
+  function isConfigured(profile) {
+    return Boolean(profile && (profile.type === "roborio" || (profile.host && profile.username &&
+      (profile.authMode !== "key" || profile.privateKeyPath))));
+  }
 
   function newTarget() {
     const profile = activeProfile();
-    const configured = profile.type === "roborio" || Boolean(profile.host && profile.username &&
-      (profile.authMode !== "key" || profile.privateKeyPath));
     return {
       profile,
       controller: new AbortController(),
       attempts: 0,
       retryAt: 0,
       status: {
-        revision, profileId: profile.id, profileName: profile.name, configured,
-        connected: false, host: null, storage: null, error: null, remoteVersion: 0, available: 0
+        revision, profileId: profile?.id ?? null, profileName: profile?.name ?? null,
+        configured: isConfigured(profile), connected: false, host: null, storage: null,
+        error: null, remoteVersion: 0, available: 0, autoSyncing: false
       }
     };
   }
@@ -120,6 +134,7 @@ module.exports = function initialize(ctx) {
   function recordOffline(current, error) {
     current.connection?.session.close();
     current.connection = null;
+    current.autoPending = false;
     const delay = Math.min(monitorInterval * 2 ** current.attempts, 60000);
     current.attempts = Math.min(current.attempts + 1, 4);
     current.retryAt = Date.now() + delay;
@@ -138,30 +153,16 @@ module.exports = function initialize(ctx) {
 
     const profile = current.profile;
     current.connecting = (async () => {
-      const options = { port: 22, username: "lvuser", password: "", readyTimeout: 2500, signal };
       let connection;
       try {
-        if (profile.type === "custom") {
-          options.port = profile.port;
-          options.username = profile.username;
-          if (profile.authMode === "key") {
-            delete options.password;
-            options.privateKey = await fs.readFile(profile.privateKeyPath, { signal });
-            options.passphrase = profile.passphrase;
-          } else {
-            options.password = profile.password;
-          }
-          connection = { host: profile.host, session: await ssh.connect({ ...options, host: profile.host }) };
-        } else if (profile.hostOverride) {
-          connection = { host: profile.hostOverride, session: await ssh.connect({ ...options, host: profile.hostOverride }) };
-        } else {
-          connection = await ssh.probe(rioHosts(profile), options);
-        }
+        connection = await openConnection(profile, signal);
         signal.throwIfAborted();
         current.connection = connection;
         current.attempts = 0;
         current.retryAt = 0;
+        current.autoPending = current.profile.autoDownload && current.suppressAuto !== current.connecting;
         updateStatus(current, { connected: true, host: connection.host, error: null });
+        queueMicrotask(() => maybeAutoDownload(current));
         return connection;
       } catch (error) {
         connection?.session.close();
@@ -173,7 +174,28 @@ module.exports = function initialize(ctx) {
       return await current.connecting;
     } finally {
       current.connecting = null;
+      current.suppressAuto = null;
     }
+  }
+
+  async function openConnection(profile, signal) {
+    if (!isConfigured(profile)) throw new Error("Set the SSH host, username, and authentication in Settings.");
+    const options = { port: 22, username: "lvuser", password: "", readyTimeout: 2500, signal };
+    if (profile.type === "roborio" && !profile.hostOverride) return ssh.probe(rioHosts(profile), options);
+
+    const host = profile.type === "roborio" ? profile.hostOverride : profile.host;
+    if (profile.type === "custom") {
+      options.port = profile.port;
+      options.username = profile.username;
+      if (profile.authMode === "key") {
+        delete options.password;
+        options.privateKey = await fs.readFile(profile.privateKeyPath, { signal });
+        options.passphrase = profile.passphrase;
+      } else {
+        options.password = profile.password;
+      }
+    }
+    return { host, session: await ssh.connect({ ...options, host }) };
   }
 
   function closeTarget(current) {
@@ -198,13 +220,14 @@ module.exports = function initialize(ctx) {
       if (signal.aborted || operation) return;
       const timeout = AbortSignal.timeout(pollTimeout);
       const pollSignal = AbortSignal.any([signal, timeout]);
-      const remotePath = "'" + current.profile.robotPath.replaceAll("'", "'\\''") + "'";
+      const profile = current.profile;
+      const remotePath = "'" + profile.robotPath.replaceAll("'", "'\\''") + "'";
       const [disk, remote, local] = await Promise.allSettled([
         session.exec("LC_ALL=C df -kP " + remotePath, { signal: pollSignal }),
-        abortable(listRemote(session, current.profile), pollSignal),
-        listLocal(current.profile)
+        abortable(listRemote(session, profile), pollSignal),
+        listLocal(profile)
       ]);
-      if (signal.aborted || current.connection?.session !== session || operation) return;
+      if (signal.aborted || current.connection?.session !== session || operation || profile !== current.profile) return;
       if (!session.isConnected() || timeout.aborted) {
         recordOffline(current, new Error("Robot stopped responding."));
         return;
@@ -213,15 +236,13 @@ module.exports = function initialize(ctx) {
       const storage = disk.status === "fulfilled" && disk.value.code === 0 ? storageFromDf(disk.value.stdout) : null;
       const changes = { storage };
       if (remote.status === "fulfilled") {
-        const listing = JSON.stringify(remote.value);
+        const files = markSynced(remote.value, local.status === "fulfilled" ? local.value : []);
+        const listing = JSON.stringify(files);
         if (current.listing !== listing) {
           current.listing = listing;
           changes.remoteVersion = current.status.remoteVersion + 1;
         }
-        if (local.status === "fulfilled") {
-          const saved = new Map(local.value.map((file) => [file.name, file]));
-          changes.available = remote.value.filter((file) => !matches(saved.get(file.name), file)).length;
-        }
+        changes.available = local.status === "fulfilled" ? files.filter((file) => !file.synced).length : 0;
       } else {
         changes.available = 0;
         current.listing = null;
@@ -237,11 +258,12 @@ module.exports = function initialize(ctx) {
     }
   }
 
-  function snapshot(expectedRevision) {
+  function snapshot(expectedRevision, requireProfile = true) {
     if (disposed) throw new Error("Log Manager is closed.");
     if (expectedRevision !== undefined && expectedRevision !== revision) {
       throw new Error("The log profile changed. Refresh and try again.");
     }
+    if (requireProfile && !target.profile) throw new Error("Add a robot profile first.");
     return target;
   }
 
@@ -253,13 +275,15 @@ module.exports = function initialize(ctx) {
     const previous = target;
     config = next;
     const profile = activeProfile();
-    if (JSON.stringify(profile) !== JSON.stringify(previous.profile)) {
+    if (connectionSettings(profile) !== connectionSettings(previous.profile)) {
       closeTarget(previous);
       target = newTarget();
       ctx.send(prefix + "status", target.status);
       scheduleMonitor();
     } else {
-      updateStatus(previous, { revision });
+      previous.profile = profile;
+      if (!profile?.autoDownload) previous.autoPending = false;
+      updateStatus(previous, { revision, profileName: profile?.name ?? null, available: 0, storage: null });
     }
     return config;
   }
@@ -272,6 +296,7 @@ module.exports = function initialize(ctx) {
       return await action(controller.signal);
     } finally {
       operation = null;
+      queueMicrotask(() => maybeAutoDownload(target));
     }
   }
 
@@ -295,13 +320,26 @@ module.exports = function initialize(ctx) {
   }
 
   handle("get-config", () => config);
+  handle("default-save-path", (_event, name) => defaultSavePath(name));
+  handle("test-connection", async (_event, profile) => {
+    const draft = normalizeProfile(profile);
+    const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(6000)]);
+    const started = performance.now();
+    const { host, session } = await openConnection(draft, signal);
+    try {
+      signal.throwIfAborted();
+      return { host, latencyMs: Math.round(performance.now() - started) };
+    } finally {
+      session.close();
+    }
+  });
   handle("get-status", () => target.status);
   handle("save-config", (_event, next, expectedRevision) => {
-    snapshot(expectedRevision);
+    snapshot(expectedRevision, false);
     return save(normalizeConfig(next));
   });
   handle("set-active-profile", (_event, id, expectedRevision) => {
-    snapshot(expectedRevision);
+    snapshot(expectedRevision, false);
     if (!config.profiles.some((profile) => profile.id === id)) throw new Error("Log profile does not exist.");
     return id === config.activeProfileId ? config : save({ ...config, activeProfileId: id });
   });
@@ -320,30 +358,37 @@ module.exports = function initialize(ctx) {
   handle("list-local", (_event, expectedRevision) => listLocal(snapshot(expectedRevision).profile));
   handle("list-remote", async (_event, expectedRevision) => {
     const current = snapshot(expectedRevision);
+    const profile = current.profile;
     const { session } = await connect(current, true);
-    const files = await listRemote(session, current.profile);
+    const [files, local] = await Promise.all([listRemote(session, profile), listLocal(profile)]);
+    snapshot(expectedRevision);
     current.controller.signal.throwIfAborted();
-    return files;
+    return markSynced(files, local);
   });
 
-  handle("sync", (_event, { selectedFiles, expectedRevision } = {}) => {
-    const current = snapshot(expectedRevision);
-    const profile = current.profile;
-    if (selectedFiles != null && (!Array.isArray(selectedFiles) || !selectedFiles.length)) {
-      throw new Error("Select at least one log to pull.");
-    }
-    const selection = selectedFiles == null ? null : [...new Set(selectedFiles)];
-    for (const name of selection ?? []) checkedFile(profile, name, true);
+  function maybeAutoDownload(current) {
+    if (disposed || operation || target !== current || !current.autoPending || !current.connection?.session.isConnected()) return;
+    current.autoPending = false;
+    updateStatus(current, { autoSyncing: true });
+    const expectedRevision = revision;
+    void syncFiles(current, { automatic: true }).then(
+      (result) => ctx.send(prefix + "auto-sync", { revision: expectedRevision, result }),
+      (error) => ctx.send(prefix + "auto-sync", { revision: expectedRevision, error: error.message })
+    ).finally(() => updateStatus(current, { autoSyncing: false }));
+  }
 
+  function syncFiles(current, { selection = null, automatic = false } = {}) {
+    const profile = current.profile;
     return withOperation(async (signal) => {
       let count = 0;
       let skipped = 0;
       let retained = 0;
       let staging;
-      const progress = (value) => ctx.send(prefix + "progress", { profileId: profile.id, revision, ...value });
+      const progress = (value) => ctx.send(prefix + "progress", { profileId: profile.id, revision, automatic, ...value });
       try {
         progress({ stage: "connecting" });
         const { session } = await abortable(connect(current, true), signal);
+        if (!selection) current.autoPending = false;
         const files = await abortable(listRemote(session, profile), signal);
         const byName = new Map(files.map((file) => [file.name, file]));
         const chosen = selection ? selection.map((name) => {
@@ -358,7 +403,9 @@ module.exports = function initialize(ctx) {
           const remote = checkedFile(profile, file.name, true);
           const destination = checkedFile(profile, file.name);
           const existing = await localFile(destination);
-          if (!selection && !profile.deleteAfterSync && matches(existing, file)) {
+          const alreadyLocal = existing?.size === file.size;
+          const unchanged = alreadyLocal && Math.floor(existing.mtime / 1000) === file.mtime / 1000;
+          if (automatic ? alreadyLocal : !selection && !profile.deleteAfterSync && unchanged) {
             skipped++;
             continue;
           }
@@ -404,10 +451,22 @@ module.exports = function initialize(ctx) {
         if (staging) await fs.rm(staging, { recursive: true, force: true });
       }
     }, { sync: true });
+  }
+
+  handle("sync", (_event, { selectedFiles, expectedRevision } = {}) => {
+    const current = snapshot(expectedRevision);
+    if (selectedFiles != null && (!Array.isArray(selectedFiles) || !selectedFiles.length)) {
+      throw new Error("Select at least one log to pull.");
+    }
+    const selection = selectedFiles == null ? null : [...new Set(selectedFiles)];
+    for (const name of selection ?? []) checkedFile(current.profile, name, true);
+    return syncFiles(current, { selection });
   });
 
   handle("cancel-sync", () => {
     if (!operation?.sync) return false;
+    target.autoPending = false;
+    target.suppressAuto = target.connecting;
     operation.controller.abort();
     return true;
   });
@@ -433,10 +492,12 @@ module.exports = function initialize(ctx) {
     });
   });
 
-  handle("open-in-ascope", async (event, filename, merge = false, expectedRevision) => {
+  handle("open-in-ascope", async (event, { filename, merge, newWindow } = {}, expectedRevision) => {
     const fullPath = await existingLocal(snapshot(expectedRevision), filename);
     const win = ctx.BrowserWindow.fromWebContents(event.sender);
-    if (!ctx.sendToApp(win, "open-files", { files: [fullPath], merge: merge === true })) {
+    if (newWindow === true) {
+      await openInNewHub(ctx, win, [fullPath]);
+    } else if (!ctx.sendToApp(win, "open-files", { files: [fullPath], merge: merge === true })) {
       ctx.app.emit("open-file", { preventDefault() {} }, fullPath);
     }
     return true;
@@ -451,6 +512,7 @@ module.exports = function initialize(ctx) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    lifetime.abort();
     clearTimeout(monitorTimer);
     operation?.controller.abort();
     closeTarget(target);

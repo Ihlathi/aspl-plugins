@@ -21,8 +21,9 @@ const listErrors = {};
 const listRequests = { local: 0, remote: 0 };
 const search = { local: "", remote: "" };
 const sort = { local: { field: "mtime", direction: -1 }, remote: { field: "mtime", direction: -1 } };
-let confirming;
-let confirmationTimer;
+const profileTypes = { custom: "Custom SSH Host", roborio: "FRC roboRIO" };
+const mac = /^Mac/.test(window.navigator?.platform ?? "");
+const openInNewWindow = (event) => mac ? event.metaKey : event.ctrlKey;
 
 function element(tag, className = "", text) {
   const node = document.createElement(tag);
@@ -47,13 +48,15 @@ function revision() {
 }
 
 function connectionLabel() {
-  if (status?.connected) return status.storage ? status.storage.percent + "%" : "Online";
+  if (!status?.profileId) return "No Robot";
+  if (status.connected) return status.storage ? status.storage.percent + "%" : "Online";
   if (status && !status.configured) return "Set up";
   return "Offline";
 }
 
 function connectionTitle() {
-  if (status?.connected) return "Connected to " + status.host;
+  if (!status?.profileId) return "Add a robot profile";
+  if (status.connected) return "Connected to " + status.host;
   return status?.error || (status?.configured === false ? "Configure this SSH profile" : "Robot offline");
 }
 
@@ -61,10 +64,11 @@ function updateConnection() {
   const connected = Boolean(status?.connected);
   const label = connectionLabel();
   const title = connectionTitle();
-  const profileName = status?.profileName || activeProfile()?.name || "roboRIO";
+  const profileName = status?.profileName || activeProfile()?.name;
   if (statusPill) {
+    statusPill.dot.hidden = !profileName;
     statusPill.dot.dataset.online = connected;
-    statusPill.label.textContent = profileName + " " + label;
+    statusPill.label.textContent = profileName ? profileName + " " + label : "Logs · No Robot";
     statusPill.button.title = title;
   }
   workspace.setBadge(viewId, status?.available ? String(status.available) : null);
@@ -73,6 +77,9 @@ function updateConnection() {
   ui.dot.dataset.online = connected;
   ui.connectionText.textContent = label;
   ui.connection.title = title;
+  ui.connection.hidden = !profileName;
+  ui.storage.hidden = !profileName;
+  ui.updateSettingsStatus();
   const storage = status?.storage;
   ui.storageBar.hidden = !storage;
   ui.storageText.textContent = storage ? formatSize(storage.used) + " of " + formatSize(storage.total) : "Storage unavailable";
@@ -105,13 +112,13 @@ function record(text, level = "info", notify = false) {
   if (notify) workspace.notify(text, level);
 }
 
-function clearConfirmation() {
-  confirming = null;
-  clearTimeout(confirmationTimer);
+function closeOverlays() {
+  ui?.menu.close();
+  if (ui?.confirmation.dialog.open) ui.confirmation.dialog.close();
 }
 
 function resetLists() {
-  clearConfirmation();
+  closeOverlays();
   for (const name of ["local", "remote"]) {
     lists[name] = [];
     listRequests[name]++;
@@ -140,6 +147,10 @@ function receiveStatus(next) {
   if (status && next.revision < status.revision) return;
   const previous = status;
   status = next;
+  if (next.autoSyncing && !previous?.autoSyncing && ui) {
+    prepareCancel();
+    receiveProgress({ stage: "connecting", automatic: true, revision: next.revision });
+  }
   if (previous?.revision !== next.revision) {
     resetLists();
     void refreshConfig();
@@ -154,6 +165,7 @@ function receiveStatus(next) {
       renderContent();
     }
   }
+  if (ui && previous?.autoSyncing !== next.autoSyncing) renderContent();
   updateConnection();
 }
 
@@ -181,34 +193,55 @@ function refreshShown() {
 
 function updateProfileSelector() {
   if (!ui || !config) return;
-  ui.profiles.replaceChildren(...config.profiles.map((profile) => {
+  const choices = config.profiles.map((profile) => {
     const choice = element("option", "", profile.name);
     choice.value = profile.id;
     return choice;
-  }));
-  ui.profiles.value = config.activeProfileId;
+  });
+  if (!config.profiles.length) {
+    const empty = element("option", "", "Select Robot");
+    empty.value = "";
+    empty.disabled = true;
+    choices.push(empty);
+  }
+  const group = element("optgroup");
+  group.label = "Profiles";
+  const add = element("option", "", "+ New Profile…");
+  add.value = "__new_profile__";
+  add.dataset.newProfile = "true";
+  group.append(add);
+  ui.profiles.replaceChildren(...choices, group);
+  ui.profiles.value = config.activeProfileId ?? "";
   renderContent();
 }
 
+function configReady() {
+  return Boolean(config && appliedRevision === revision());
+}
+
 function ready() {
-  return Boolean(activeProfile() && appliedRevision === revision());
+  return configReady() && Boolean(activeProfile());
+}
+
+function locked() {
+  return busy || syncing || status?.autoSyncing || changingProfile;
 }
 
 function updateControls() {
   if (!ui) return;
-  const locked = busy || syncing || changingProfile;
-  ui.profiles.disabled = locked || !ready();
-  ui.settings.disabled = locked || !ready();
-  ui.sync.disabled = locked || !ready() || status?.configured === false;
-  ui.sync.textContent = syncing ? "Syncing…" : "Sync Logs";
-  ui.cancel.hidden = !syncing;
-  ui.transfer.hidden = !syncing;
-  ui.refresh.disabled = !ready() || (tab === "remote" && !status?.configured) || locked;
+  const transferring = syncing || status?.autoSyncing;
+  ui.profiles.disabled = locked() || !configReady();
+  ui.settings.disabled = locked() || !configReady();
+  ui.sync.disabled = locked() || !ready() || status?.configured === false;
+  ui.sync.textContent = status?.autoSyncing ? "Auto-downloading…" : syncing ? "Syncing…" : "Sync Logs";
+  ui.cancel.hidden = !transferring;
+  ui.transfer.hidden = !transferring;
+  ui.refresh.disabled = !ready() || (tab === "remote" && !status?.configured) || locked();
 }
 
 async function changeProfile(id) {
   changingProfile = true;
-  clearConfirmation();
+  closeOverlays();
   updateControls();
   renderContent();
   try {
@@ -226,10 +259,12 @@ async function changeProfile(id) {
 }
 
 function receiveProgress(progress) {
-  if (!ui || !syncing || progress.revision !== revision()) return;
+  if (!ui || (!syncing && !progress.automatic) || progress.revision !== revision()) return;
   if (progress.stage === "connecting") {
-    ui.transferText.textContent = "Connecting…";
+    ui.transferText.textContent = progress.automatic ? "Checking for new logs…" : "Connecting…";
+    ui.transferText.title = "";
     ui.transferBar.removeAttribute("value");
+    ui.transferBar.title = "";
     return;
   }
   ui.transferText.textContent = progress.index + "/" + progress.files + " · " + progress.name;
@@ -239,35 +274,54 @@ function receiveProgress(progress) {
   ui.transferBar.title = formatSize(progress.transferred) + " of " + formatSize(progress.total);
 }
 
-async function runSync(selectedFiles = null) {
-  if (!ready() || busy || syncing || changingProfile) return;
-  clearConfirmation();
-  syncing = true;
-  const name = activeProfile().name;
+function prepareCancel() {
   ui.cancel.disabled = false;
   ui.cancel.textContent = "Cancel";
+}
+
+function recordSyncResult(result, automatic = false) {
+  const copied = result.count + (result.count === 1 ? " log pulled" : " logs pulled");
+  const prefix = automatic ? "Auto-download: " : "";
+  if (result.cancelled) {
+    record(prefix + "Cancelled · " + copied, "info", true);
+  } else if (result.retained) {
+    record(prefix + copied + " · " + result.retained + " changed on the robot and were kept", "warn", true);
+  } else if (!automatic || result.count) {
+    record(prefix + (result.skipped ? copied + " · " + result.skipped + " already local" : copied), "success", true);
+  }
+}
+
+function refreshAfterSync() {
+  return Promise.all([refreshList("local"), status?.connected && refreshList("remote")]);
+}
+
+async function runSync(selectedFiles = null) {
+  if (!ready() || locked()) return;
+  closeOverlays();
+  syncing = true;
+  const name = activeProfile().name;
+  prepareCancel();
   receiveProgress({ stage: "connecting", revision: revision() });
   updateControls();
   renderContent();
   record(selectedFiles ? "Pulling " + selectedFiles[0] : "Sync started for " + name);
   try {
-    const result = await invoke("sync", { selectedFiles, expectedRevision: revision() });
-    const copied = result.count + (result.count === 1 ? " log pulled" : " logs pulled");
-    if (result.cancelled) {
-      record("Sync cancelled · " + copied, "info", true);
-    } else if (result.retained) {
-      record(copied + " · " + result.retained + " changed on the robot and were kept", "warn", true);
-    } else {
-      record(result.skipped ? copied + " · " + result.skipped + " already local" : copied, "success", true);
-    }
+    recordSyncResult(await invoke("sync", { selectedFiles, expectedRevision: revision() }));
   } catch (error) {
     record(message(error), "error", true);
   } finally {
     syncing = false;
     updateControls();
     renderContent();
-    await Promise.all([refreshList("local"), status?.connected && refreshList("remote")]);
+    await refreshAfterSync();
   }
+}
+
+function receiveAutoSync({ revision: current, result, error }) {
+  if (current !== revision()) return;
+  if (error) record("Auto-download: " + error, "error", true);
+  else recordSyncResult(result, true);
+  void refreshAfterSync();
 }
 
 async function cancelSync() {
@@ -282,17 +336,16 @@ async function cancelSync() {
   }
 }
 
-async function fileAction(action, filename, name) {
-  if (!ready() || busy || syncing || changingProfile) return;
-  clearConfirmation();
+async function fileAction(action, filename, name, current = revision()) {
+  if (!ready() || locked() || current !== revision()) return;
+  closeOverlays();
   busy = true;
   updateControls();
   renderContent();
   try {
-    const current = revision();
-    if (action === "open" || action === "merge") {
-      await invoke("open-in-ascope", filename, action === "merge", current);
-      workspace.switchView("advantagescope");
+    if (["open", "merge", "new-window"].includes(action)) {
+      await invoke("open-in-ascope", { filename, merge: action === "merge", newWindow: action === "new-window" }, current);
+      if (action !== "new-window") workspace.switchView("advantagescope");
     } else if (action === "reveal") {
       await invoke("reveal", filename, current);
     } else {
@@ -316,38 +369,47 @@ function sortRows(files, name) {
     : a[field] - b[field]) || a.name.localeCompare(b.name));
 }
 
+function canUseRow(name) {
+  return ready() && !locked() && (name === "local" || status?.connected);
+}
+
+function askToDelete(file, name) {
+  const current = revision();
+  const place = name === "local" ? "This file will be deleted from this computer."
+    : "This file will be deleted from " + activeProfile().name + ".";
+  ui.confirmation.open("Delete log?", file.name, place, () => fileAction("delete", file.name, name, current));
+}
+
+function rowMenu(file, name, anchor, position) {
+  if (!canUseRow(name)) return;
+  const action = (id) => () => fileAction(id, file.name, name);
+  const entries = name === "local" ? [
+    ["Open", action("open")],
+    ["Open in New Window", action("new-window")],
+    ["Merge into Current", action("merge")],
+    [mac ? "Reveal in Finder" : /^Win/.test(window.navigator?.platform ?? "") ? "Reveal in Explorer" : "Reveal in File Manager", action("reveal")],
+    null,
+    ["Delete…", () => askToDelete(file, name), true]
+  ] : [
+    ["Pull", () => runSync([file.name])],
+    null,
+    ["Delete from Robot…", () => askToDelete(file, name), true]
+  ];
+  ui.menu.open(entries, anchor, position);
+}
+
 function rowActions(file, name) {
   const cell = element("td");
   const actions = element("div", "lm-row-actions");
-  if (name === "local") {
-    actions.append(
-      button("Open", () => fileAction("open", file.name, name), "lm-emphasis"),
-      button("Merge", () => fileAction("merge", file.name, name)),
-      button("Reveal", () => fileAction("reveal", file.name, name))
-    );
-  } else {
-    actions.append(button("Pull", () => runSync([file.name]), "lm-emphasis"));
-  }
-  const key = name + ":" + file.name;
-  const deleting = confirming === key;
-  const remove = button(deleting ? "Confirm Delete" : "Delete", () => {
-    if (confirming === key) {
-      void fileAction("delete", file.name, name);
-    } else {
-      clearConfirmation();
-      confirming = key;
-      confirmationTimer = setTimeout(() => {
-        clearConfirmation();
-        renderContent();
-      }, 5000);
-      renderContent();
-      ui.content.querySelector(".lm-confirm-delete")?.focus();
-    }
-  }, deleting ? "lm-confirm-delete" : "lm-delete");
-  remove.setAttribute("aria-label", (deleting ? "Confirm delete " : "Delete ") + file.name);
-  actions.append(remove);
-  for (const action of actions.children) action.disabled = !ready() || busy || syncing || changingProfile ||
-    (name === "remote" && !status?.connected);
+  const open = name === "local"
+    ? button("Open", (event) => fileAction(openInNewWindow(event) ? "new-window" : "open", file.name, name), "lm-emphasis")
+    : button("Pull", () => runSync([file.name]), "lm-emphasis");
+  if (name === "local") open.title = mac ? "⌘-click to open in a new window" : "Ctrl-click to open in a new window";
+  const more = button("⋯", () => rowMenu(file, name, more), "lm-more");
+  more.setAttribute("aria-label", "Actions for " + file.name);
+  more.setAttribute("aria-haspopup", "menu");
+  open.disabled = more.disabled = !canUseRow(name);
+  actions.append(open, more);
   cell.append(actions);
   return cell;
 }
@@ -364,7 +426,7 @@ function renderFiles(name) {
     th.setAttribute("aria-sort", selected ? (current.direction === 1 ? "ascending" : "descending") : "none");
     const indicator = selected ? (current.direction === 1 ? " ↑" : " ↓") : "";
     th.append(button(label + indicator, () => {
-      clearConfirmation();
+      closeOverlays();
       sort[name] = { field, direction: selected ? -current.direction : field === "name" ? 1 : -1 };
       renderContent();
       ui.content.querySelector(".lm-col-" + field + " button")?.focus();
@@ -393,7 +455,7 @@ function renderFiles(name) {
     else if (name === "local" && profile.type === "roborio" && !profile.teamNumber &&
         !profile.hostOverride && !status?.connected) {
       empty.append(element("div", "", "Enter your FRC team number to find your roboRIO."),
-        button("Set Team Number", ui.openSettings, "lm-setup"));
+        button("Set Team Number", () => ui.openSettings(), "lm-setup"));
     } else empty.textContent = name === "local" ? "No local logs. Sync logs from your robot to get started." : "No logs in the remote folder.";
     const row = element("tr");
     row.append(empty);
@@ -405,6 +467,30 @@ function renderFiles(name) {
     const filename = element("span", "", file.name);
     filename.title = file.name;
     title.append(filename);
+    if (name === "remote" && file.synced) {
+      const synced = element("span", "lm-synced", "Local");
+      synced.title = "A local file has the same name and size";
+      title.append(synced);
+    }
+    row.className = "lm-log-row";
+    row.addEventListener("contextmenu", (event) => {
+      if (!canUseRow(name)) return;
+      event.preventDefault();
+      const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : undefined;
+      rowMenu(file, name, row.querySelector(".lm-more"), position);
+    });
+    if (name === "local") {
+      row.tabIndex = 0;
+      const openRow = (event) => {
+        if (event.target.closest("button")) return;
+        const action = openInNewWindow(event) ? "new-window" : "open";
+        void fileAction(action, file.name, name);
+      };
+      row.addEventListener("dblclick", openRow);
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && event.target === row) openRow(event);
+      });
+    }
     const modified = new Date(file.mtime);
     row.append(title, element("td", "lm-size", formatSize(file.size)),
       element("td", "lm-date", Number.isNaN(modified.getTime()) ? "—" : modified.toLocaleString()), rowActions(file, name));
@@ -417,8 +503,22 @@ function renderFiles(name) {
 
 function renderContent() {
   if (!ui) return;
-  ui.toolbar.hidden = tab === "activity";
-  ui.footer.hidden = tab === "activity";
+  ui.menu.close();
+  const empty = configReady() && !activeProfile();
+  ui.toolbar.hidden = empty || tab === "activity";
+  ui.footer.hidden = empty || tab === "activity";
+  if (empty) {
+    const wrapper = element("div", "lm-onboarding");
+    const card = element("section", "lm-onboarding-card");
+    const actions = element("div", "lm-onboarding-actions");
+    actions.append(button(profileTypes.custom, () => ui.openSettings("custom"), "lm-primary"),
+      button(profileTypes.roborio, () => ui.openSettings("roborio")));
+    card.append(element("h2", "", "Add a Robot Profile"),
+      element("p", "", "Connect to a robot to browse and download its logs."), actions);
+    wrapper.append(card);
+    ui.content.replaceChildren(wrapper);
+    return;
+  }
   if (tab === "activity") {
     if (!activity.length) {
       ui.content.replaceChildren(element("p", "lm-empty", "Sync and file operations will appear here."));
@@ -445,7 +545,7 @@ function renderContent() {
 
 function switchTab(name) {
   tab = name;
-  clearConfirmation();
+  closeOverlays();
   for (const [id, item] of Object.entries(ui.tabs)) item.setAttribute("aria-pressed", String(id === tab));
   ui.search.value = search[name] || "";
   ui.search.placeholder = name === "remote" ? "Filter remote logs" : "Filter local logs";
@@ -456,35 +556,222 @@ function switchTab(name) {
   void refreshShown();
 }
 
-function settingsDialog() {
+function confirmationDialog() {
+  const dialog = element("dialog", "lm-confirmation");
+  const title = element("h2");
+  title.id = "lm-confirmation-title";
+  dialog.setAttribute("aria-labelledby", title.id);
+  const subject = element("strong", "lm-confirm-subject");
+  const detail = element("p");
+  const actions = element("div", "lm-settings-footer");
+  let confirm;
+  const cancel = button("Cancel", () => dialog.close());
+  cancel.autofocus = true;
+  actions.append(cancel, button("Delete", () => {
+    const action = confirm;
+    dialog.close();
+    void action();
+  }, "lm-danger"));
+  dialog.append(title, subject, detail, actions);
+  return {
+    dialog,
+    open(heading, exactName, description, action) {
+      if (dialog.open) return;
+      title.textContent = heading;
+      subject.textContent = exactName;
+      detail.textContent = description;
+      confirm = action;
+      dialog.showModal();
+    }
+  };
+}
+
+function contextMenu(root, scroll) {
+  const menu = element("div", "lm-context-menu");
+  menu.hidden = true;
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "Log actions");
+  let anchor;
+
+  function close(restoreFocus = false) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    anchor?.setAttribute("aria-expanded", "false");
+    if (restoreFocus && anchor?.isConnected) anchor.focus({ preventScroll: true });
+    anchor = undefined;
+  }
+
+  function clickAway(event) {
+    if (!menu.contains(event.target) && !anchor?.contains(event.target)) close();
+  }
+
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" || event.key === "Tab") {
+      if (event.key === "Escape") event.preventDefault();
+      close(true);
+      return;
+    }
+    const buttons = [...menu.querySelectorAll("button")];
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      buttons[(index + step + buttons.length) % buttons.length]?.focus();
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      buttons.at(event.key === "Home" ? 0 : -1)?.focus();
+    }
+  });
+  const dismiss = () => close();
+  scroll.addEventListener("scroll", dismiss);
+  document.addEventListener("pointerdown", clickAway, true);
+  window.addEventListener("resize", dismiss);
+  root.append(menu);
+
+  return {
+    close,
+    dispose() {
+      close();
+      document.removeEventListener("pointerdown", clickAway, true);
+      window.removeEventListener("resize", dismiss);
+      scroll.removeEventListener("scroll", dismiss);
+    },
+    open(entries, from, position) {
+      if (!menu.hidden && anchor === from && !position) {
+        close(true);
+        return;
+      }
+      close();
+      anchor = from;
+      anchor.setAttribute("aria-expanded", "true");
+      menu.replaceChildren(...entries.map((entry) => {
+        if (!entry) {
+          const separator = element("div", "lm-menu-separator");
+          separator.setAttribute("role", "separator");
+          return separator;
+        }
+        const [label, callback, danger] = entry;
+        const item = button(label, () => {
+          close(true);
+          callback();
+        }, danger ? "lm-menu-danger" : "");
+        item.setAttribute("role", "menuitem");
+        item.tabIndex = -1;
+        return item;
+      }));
+      const rootRect = root.getBoundingClientRect();
+      const anchorRect = anchor.getBoundingClientRect();
+      menu.hidden = false;
+      const x = position ? position.x : anchorRect.right - menu.offsetWidth;
+      const y = position ? position.y : anchorRect.bottom + 4;
+      menu.style.left = Math.max(4, Math.min(x - rootRect.left, root.clientWidth - menu.offsetWidth - 4)) + "px";
+      menu.style.top = Math.max(4, Math.min(y - rootRect.top, root.clientHeight - menu.offsetHeight - 4)) + "px";
+      menu.querySelector("button")?.focus({ preventScroll: true });
+    }
+  };
+}
+
+function settingsDialog(confirmation) {
   const dialog = element("dialog", "lm-settings");
-  dialog.setAttribute("aria-labelledby", "lm-settings-title");
-  const form = element("form");
-  const header = element("div", "lm-settings-header");
-  const title = element("h2", "", "Log Settings");
+  const top = element("div", "lm-settings-header");
+  const title = element("h2", "", "Log Manager Settings");
   title.id = "lm-settings-title";
-  const mode = element("select");
-  mode.setAttribute("aria-label", "Profile to configure");
-  header.append(title, mode);
+  dialog.setAttribute("aria-labelledby", title.id);
+  const close = button("Close", () => dialog.close());
+  top.append(title, close);
+
+  const layout = element("div", "lm-settings-layout");
+  const sidebar = element("aside", "lm-settings-sidebar");
+  sidebar.setAttribute("aria-label", "Robot profiles");
+  const profileList = element("div", "lm-settings-profiles");
+  const newProfile = button("+ New Profile", () => startNew("custom"), "lm-new-profile");
+  sidebar.append(element("h3", "", "Profiles"), profileList, newProfile);
+
+  const form = element("form", "lm-settings-editor");
+  const editorHeading = element("h3", "lm-editor-heading");
   const fields = element("div", "lm-settings-fields");
   const error = element("p", "lm-settings-error");
   error.setAttribute("role", "alert");
   error.hidden = true;
+  const testRow = element("div", "lm-test-row");
+  const test = button("Test Connection", testConnection);
+  const testStatus = element("span", "lm-test-status");
+  testStatus.setAttribute("role", "status");
+  testRow.append(test, testStatus);
   const footer = element("div", "lm-settings-footer");
+  const remove = button("Delete Profile", askToDeleteProfile, "lm-delete-profile");
   const cancel = button("Cancel", () => dialog.close());
-  const submit = element("button", "lm-primary", "Save");
+  const submit = element("button", "lm-primary", "Save Profile");
   submit.type = "submit";
-  footer.append(cancel, submit);
-  form.append(header, fields, error, footer);
-  dialog.append(form);
+  footer.append(remove, cancel, submit);
+  form.append(editorHeading, fields, testRow, error, footer);
+  layout.append(sidebar, form);
+  dialog.append(top, layout);
 
   let draft;
+  let saveInput;
   let expected;
   let editing = false;
+  let saving = false;
+  let testRequest = 0;
+  let pathRequest = 0;
+  let dots = new Map();
+  const testResults = new Map();
 
   function showError(err) {
     error.textContent = message(err);
     error.hidden = false;
+  }
+
+  function resetTest() {
+    testRequest++;
+    test.disabled = saving;
+    testStatus.textContent = "";
+    delete testStatus.dataset.level;
+  }
+
+  function updateDots() {
+    for (const [id, dot] of dots) {
+      const live = status?.profileId === id;
+      const known = testResults.get(id);
+      dot.dataset.state = live ? (status.connected ? "online" : "offline") : (known ?? "idle");
+      dot.title = live ? (status.connected ? "Connected" : connectionTitle())
+        : known ? (known === "online" ? "Last connection test passed" : "Last connection test failed") : "Inactive";
+    }
+  }
+
+  function drawSidebar() {
+    dots = new Map();
+    profileList.replaceChildren();
+    for (const profile of config.profiles) {
+      const item = button("", () => startEdit(profile), "lm-profile-item");
+      const dot = element("span", "lm-dot");
+      const label = element("span", "lm-profile-label");
+      const name = element("span", "lm-profile-name", profile.name);
+      name.title = profile.name;
+      label.append(name, element("span", "lm-type-badge", profileTypes[profile.type]));
+      item.append(dot, label);
+      item.setAttribute("aria-pressed", String(editing && draft.id === profile.id));
+      profileList.append(item);
+      dots.set(profile.id, dot);
+    }
+    if (!config.profiles.length) profileList.append(element("p", "lm-no-profiles", "No profiles yet"));
+    newProfile.setAttribute("aria-pressed", String(!editing));
+    updateDots();
+  }
+
+  async function updateDefaultPath() {
+    const current = draft;
+    const id = ++pathRequest;
+    try {
+      const value = await invoke("default-save-path", current.name);
+      if (draft === current && id === pathRequest && current.useDefaultSavePath && dialog.open) {
+        current.savePath = value;
+        saveInput.value = value;
+      }
+    } catch (err) {
+      if (draft === current && id === pathRequest && dialog.open) showError(err);
+    }
   }
 
   function addField(label, key, options = {}) {
@@ -492,67 +779,99 @@ function settingsDialog() {
     const title = element("label", "", label);
     const input = element("input");
     input.id = "lm-settings-" + key;
+    input.name = key;
     title.htmlFor = input.id;
     input.type = options.type || "text";
     input.value = draft[key] ?? "";
     input.required = Boolean(options.required);
     if (options.placeholder) input.placeholder = options.placeholder;
     if (options.inputMode) input.inputMode = options.inputMode;
-    input.addEventListener("input", () => { draft[key] = input.value; });
+
+    function change(value) {
+      draft[key] = value;
+      resetTest();
+      if (key === "name" && draft.useDefaultSavePath) void updateDefaultPath();
+      if (key === "savePath") draft.useDefaultSavePath = false;
+    }
+
+    input.addEventListener("input", () => change(input.value));
+    const row = element("div", "lm-field-row");
+    row.append(input);
     if (options.picker) {
-      const row = element("div", "lm-field-row");
-      const browse = button("Browse…", async (event) => {
-        event.preventDefault();
+      row.append(button("Browse…", async () => {
+        const current = draft;
         try {
-          const current = draft;
           const selected = await invoke(options.picker);
-          if (selected && draft === current && dialog.open) {
+          if (selected && draft === current && input.isConnected && dialog.open) {
             input.value = selected;
-            draft[key] = selected;
+            change(selected);
           }
         } catch (err) {
-          showError(err);
+          if (draft === current && dialog.open) showError(err);
         }
-      });
-      row.append(input, browse);
-      wrapper.append(title, row);
-    } else {
-      wrapper.append(title, input);
+      }));
     }
+    if (key === "savePath") {
+      row.append(button("Use Default", () => {
+        draft.useDefaultSavePath = true;
+        void updateDefaultPath();
+      }));
+    }
+    wrapper.append(title, row);
     fields.append(wrapper);
     return input;
+  }
+
+  function addSelect(label, value, choices, onChange) {
+    const wrapper = element("label", "lm-field");
+    const select = element("select");
+    for (const [key, text] of Object.entries(choices)) {
+      const option = element("option", "", text);
+      option.value = key;
+      select.append(option);
+    }
+    select.value = value;
+    select.addEventListener("change", () => onChange(select.value));
+    wrapper.append(element("span", "", label), select);
+    fields.append(wrapper);
+    return select;
+  }
+
+  function toggle(parent, label, key) {
+    const wrapper = element("label", "lm-checkbox");
+    const input = element("input");
+    input.type = "checkbox";
+    input.checked = draft[key];
+    input.addEventListener("change", () => { draft[key] = input.checked; });
+    wrapper.append(input, element("span", "", label));
+    parent.append(wrapper);
   }
 
   function drawFields() {
     error.hidden = true;
     fields.replaceChildren();
+    editorHeading.textContent = editing ? "Edit Profile" : "New Robot Profile";
+    remove.hidden = !editing;
+    if (!editing) addSelect("Profile Type", draft.type, profileTypes, (type) => startNew(type, true));
+    const name = addField("Profile Name", "name", { required: true, placeholder: "e.g. Terra Orange Pi" });
     if (draft.type === "roborio") {
       addField("Team Number", "teamNumber", { placeholder: "e.g. 619", inputMode: "numeric" });
+      addField("Host Override", "hostOverride", { placeholder: "Optional" });
     } else {
-      addField("Profile Name", "name", { required: true, placeholder: "e.g. Terra Orange Pi" });
       const address = element("div", "lm-address");
       const host = addField("Host", "host", { required: true, placeholder: "Hostname or IP address" });
       const port = addField("Port", "port", { type: "number", required: true });
       port.min = 1;
       port.max = 65535;
-      address.append(host.parentElement, port.parentElement);
+      address.append(host.parentElement.parentElement, port.parentElement.parentElement);
       fields.append(address);
       addField("Username", "username", { required: true });
-      const auth = element("label", "lm-field");
-      const select = element("select");
-      for (const [value, label] of [["password", "Password"], ["key", "Private Key"]]) {
-        const choice = element("option", "", label);
-        choice.value = value;
-        select.append(choice);
-      }
-      select.value = draft.authMode;
-      select.addEventListener("change", () => {
-        draft.authMode = select.value;
+      addSelect("Authentication", draft.authMode, { password: "Password", key: "Private Key" }, (value) => {
+        draft.authMode = value;
+        resetTest();
         drawFields();
-        fields.querySelector("select")?.focus();
-      });
-      auth.append(element("span", "", "Authentication"), select);
-      fields.append(auth);
+        fields.querySelector(".lm-auth-choice")?.focus();
+      }).className = "lm-auth-choice";
       if (draft.authMode === "key") {
         addField("Private Key File", "privateKeyPath", { required: true, picker: "pick-key-file" });
         addField("Key Passphrase", "passphrase", { type: "password", placeholder: "Optional" });
@@ -561,60 +880,88 @@ function settingsDialog() {
       }
     }
     addField("Remote Path", "robotPath", { required: true });
-    addField("Save Location", "savePath", { required: true, picker: "pick-folder" });
-    if (draft.type === "custom") {
-      addField("File Extensions", "extensionText", { required: true, placeholder: ".wpilog, .mcap, .rlog or *" });
-      const label = element("label", "lm-checkbox");
-      const checkbox = element("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = draft.deleteAfterSync;
-      checkbox.addEventListener("change", () => { draft.deleteAfterSync = checkbox.checked; });
-      label.append(checkbox, element("span", "", "Delete remote logs after successful sync"));
-      fields.append(label);
-    }
+    saveInput = addField("Save Location", "savePath", { picker: "pick-folder" });
+    addField("File Extensions", "extensionText", { required: true, placeholder: ".wpilog, .mcap, .rlog or *" });
+    const options = element("div", "lm-settings-toggles");
+    fields.append(options);
+    toggle(options, "Delete remote logs after successful sync", "deleteAfterSync");
+    toggle(options, "Auto-download logs when connected", "autoDownload");
+    return name;
   }
 
-  function startDraft() {
-    const profile = activeProfile();
-    editing = mode.value === "active";
-    if (editing) {
-      draft = { ...profile, extensionText: profile.extensions.join(", ") };
-    } else {
-      const type = mode.value;
-      const isRio = type === "roborio";
-      const number = config.profiles.filter((entry) => entry.type === "roborio").length + 1;
-      draft = {
-        id: window.crypto.randomUUID(),
-        type,
-        name: isRio ? (number === 1 ? "roboRIO" : "roboRIO " + number) : "",
-        teamNumber: "",
-        host: "",
-        port: 22,
-        username: "",
-        authMode: "password",
-        robotPath: isRio ? "/home/lvuser/akitlogs" : "/home/robot/logs",
-        savePath: profile.savePath,
-        extensionText: ".wpilog, .mcap, .rlog",
-        deleteAfterSync: false
-      };
-    }
-    drawFields();
+  function startDraft(profile, isEditing) {
+    draft = { ...profile, extensionText: profile.extensions.join(", ") };
+    editing = isEditing;
+    resetTest();
+    drawSidebar();
+    drawFields().focus();
+    if (draft.useDefaultSavePath) void updateDefaultPath();
   }
 
-  mode.addEventListener("change", startDraft);
-  dialog.addEventListener("cancel", (event) => {
-    if (submit.disabled) event.preventDefault();
-  });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const profile = { ...draft };
-    if (profile.type === "custom") profile.extensions = draft.extensionText.split(/[\s,]+/).filter(Boolean);
-    delete profile.extensionText;
-    const profiles = editing ? config.profiles.map((entry) => entry.id === profile.id ? profile : entry)
-      : [...config.profiles, profile];
-    for (const input of form.elements) input.disabled = true;
+  function startEdit(profile) {
+    startDraft(profile, true);
+  }
+
+  function startNew(type, preserve = false) {
+    const isRio = type === "roborio";
+    const previous = preserve && !editing ? draft : null;
+    startDraft({
+      id: previous?.id ?? window.crypto.randomUUID(),
+      type,
+      name: previous?.name ?? "",
+      host: "",
+      port: 22,
+      username: "",
+      authMode: "password",
+      robotPath: isRio ? "/home/lvuser/akitlogs" : "/home/robot/logs",
+      useDefaultSavePath: previous?.useDefaultSavePath ?? true,
+      savePath: previous?.savePath,
+      extensions: isRio ? [".wpilog"] : [".wpilog", ".mcap", ".rlog"],
+      deleteAfterSync: previous?.deleteAfterSync ?? false,
+      autoDownload: previous?.autoDownload ?? false
+    }, false);
+  }
+
+  function currentProfile() {
+    const { extensionText, ...profile } = draft;
+    return { ...profile, extensions: extensionText.split(/[\s,]+/).filter(Boolean) };
+  }
+
+  async function testConnection() {
+    if (!form.reportValidity()) return;
+    const id = ++testRequest;
+    const selected = draft.id;
+    test.disabled = true;
+    testStatus.textContent = "Testing SSH connection…";
+    delete testStatus.dataset.level;
     try {
-      await invoke("save-config", { activeProfileId: profile.id, profiles }, expected);
+      const { host, latencyMs } = await invoke("test-connection", currentProfile());
+      if (id !== testRequest || !dialog.open) return;
+      testStatus.textContent = "Connected to " + host + " · " + latencyMs + " ms";
+      testStatus.dataset.level = "success";
+      testResults.set(selected, "online");
+    } catch (err) {
+      if (id !== testRequest || !dialog.open) return;
+      testStatus.textContent = message(err);
+      testStatus.dataset.level = "error";
+      testResults.set(selected, "offline");
+    } finally {
+      if (id === testRequest) {
+        test.disabled = saving;
+        updateDots();
+      }
+    }
+  }
+
+  async function persist(next) {
+    if (saving) return;
+    saving = true;
+    error.hidden = true;
+    resetTest();
+    form.inert = sidebar.inert = true;
+    close.disabled = true;
+    try {
+      await invoke("save-config", next, expected);
       dialog.close();
       receiveStatus(await invoke("get-status"));
       await refreshConfig();
@@ -622,23 +969,47 @@ function settingsDialog() {
       if (dialog.open) showError(err);
       else record(message(err), "error", true);
     } finally {
-      for (const input of form.elements) input.disabled = false;
+      saving = false;
+      form.inert = sidebar.inert = false;
+      close.disabled = test.disabled = false;
     }
+  }
+
+  function askToDeleteProfile() {
+    if (!editing || !configReady() || expected !== revision()) {
+      showError("The log profiles changed. Reopen Settings and try again.");
+      return;
+    }
+    const profile = config.profiles.find(({ id }) => id === draft.id);
+    confirmation.open("Delete robot profile?", profile.name,
+      "This removes the profile settings. Its local and remote log files are kept.", () => {
+        const profiles = config.profiles.filter(({ id }) => id !== profile.id);
+        const activeProfileId = config.activeProfileId === profile.id ? profiles[0]?.id ?? null : config.activeProfileId;
+        return persist({ profiles, activeProfileId });
+      });
+  }
+
+  dialog.addEventListener("cancel", (event) => {
+    if (saving) event.preventDefault();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const profile = currentProfile();
+    const profiles = editing ? config.profiles.map((entry) => entry.id === profile.id ? profile : entry)
+      : [...config.profiles, profile];
+    void persist({ activeProfileId: editing ? config.activeProfileId : profile.id, profiles });
   });
 
   return {
     dialog,
-    open() {
-      if (!ready()) return;
+    updateDots,
+    open(type) {
+      if (!configReady() || dialog.open || locked()) return;
       expected = revision();
-      mode.replaceChildren(...[["active", activeProfile().name], ["roborio", "New roboRIO Profile"],
-        ["custom", "New Custom SSH Host"]].map(([value, label]) => {
-        const choice = element("option", "", label);
-        choice.value = value;
-        return choice;
-      }));
-      startDraft();
       dialog.showModal();
+      const existing = activeProfile();
+      if (!type && existing) startEdit(existing);
+      else startNew(type ?? "custom");
     }
   };
 }
@@ -650,7 +1021,14 @@ function render(container) {
   const target = element("div", "lm-target");
   const profiles = element("select");
   profiles.setAttribute("aria-label", "Log profile");
-  profiles.addEventListener("change", () => void changeProfile(profiles.value));
+  profiles.addEventListener("change", () => {
+    if (profiles.selectedOptions[0]?.dataset.newProfile) {
+      profiles.value = config.activeProfileId ?? "";
+      ui.openSettings("custom");
+    } else {
+      void changeProfile(profiles.value);
+    }
+  });
   const connection = element("span", "lm-connection");
   const dot = element("span", "lm-dot");
   const connectionText = element("span");
@@ -673,8 +1051,9 @@ function render(container) {
     return [id, item];
   }));
 
-  const settings = settingsDialog();
-  const settingsButton = button("Settings", settings.open);
+  const confirmation = confirmationDialog();
+  const settings = settingsDialog(confirmation);
+  const settingsButton = button("Settings", () => settings.open());
   const controls = element("div", "lm-controls");
   const transfer = element("div", "lm-transfer");
   const transferText = element("span");
@@ -692,7 +1071,7 @@ function render(container) {
   const filter = element("input");
   filter.type = "search";
   filter.addEventListener("input", () => {
-    clearConfirmation();
+    closeOverlays();
     search[tab] = filter.value;
     renderContent();
   });
@@ -705,18 +1084,25 @@ function render(container) {
   const footerCount = element("span");
   footer.append(footerPath, footerCount);
 
-  root.append(header, toolbar, content, footer, settings.dialog);
+  root.append(header, toolbar, content, footer, settings.dialog, confirmation.dialog);
+  const menu = contextMenu(root, content);
   container.append(root);
   ui = {
-    profiles, connection, dot, connectionText, storageBar, storageText, tabs: tabButtons,
-    settings: settingsButton, settingsDialog: settings.dialog, openSettings: settings.open, transfer, transferText, transferBar,
+    profiles, connection, dot, connectionText, storage, storageBar, storageText, tabs: tabButtons,
+    settings: settingsButton, settingsDialog: settings.dialog, openSettings: settings.open, updateSettingsStatus: settings.updateDots,
+    menu, confirmation, transfer, transferText, transferBar,
     sync, cancel, toolbar, search: filter, refresh, content, footer, footerPath, footerCount
   };
   updateProfileSelector();
   updateConnection();
+  if (status?.autoSyncing) {
+    prepareCancel();
+    receiveProgress({ stage: "connecting", automatic: true, revision: revision() });
+  }
   switchTab(tab);
   return () => {
-    clearConfirmation();
+    closeOverlays();
+    menu.dispose();
     ui = undefined;
   };
 }
@@ -732,7 +1118,7 @@ const unregisterView = workspace.registerView({
   },
   onHide() {
     visible = false;
-    clearConfirmation();
+    closeOverlays();
     if (ui?.settingsDialog.open) ui.settingsDialog.close();
     renderContent();
   }
@@ -754,12 +1140,14 @@ const unregisterStatus = workspace.registerStatusItem({
 
 const unsubscribeStatus = listen("status", receiveStatus);
 const unsubscribeProgress = listen("progress", receiveProgress);
+const unsubscribeAutoSync = listen("auto-sync", receiveAutoSync);
 void invoke("get-status").then((initial) => {
   if (!status) receiveStatus(initial);
 }).catch((error) => record(message(error), "error", true));
 
 window.addEventListener("pagehide", () => {
   unsubscribeProgress();
+  unsubscribeAutoSync();
   unsubscribeStatus();
   unregisterStatus();
   unregisterView();
