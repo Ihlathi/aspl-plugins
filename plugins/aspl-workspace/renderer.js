@@ -18,6 +18,9 @@
 
   const panels = element("div", "panels");
   panels.hidden = true;
+  const titlebar = element("div", "titlebar");
+  titlebar.setAttribute("aria-hidden", "true");
+  panels.append(titlebar);
   const bar = element("div", "bar");
   const tabs = element("nav", "tabs");
   tabs.setAttribute("aria-label", "Workspace views");
@@ -121,6 +124,7 @@
       runCallback(previousId, "onHide", previous.onHide);
     }
 
+    titlebar.textContent = next?.title ?? "";
     panels.hidden = !next;
     document.body.classList.toggle(serviceId + "--active", Boolean(next));
     button.scrollIntoView({ block: "nearest", inline: "nearest" });
