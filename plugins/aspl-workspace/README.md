@@ -1,6 +1,6 @@
 # ASPL Workspace
 
-ASPL Workspace adds a 34 px bottom bar to AdvantageScope's hub. The first tab opens the stock AdvantageScope workspace. Plugin views fill the area above the bar, below any custom window title bar.
+ASPL Workspace adds a 34 px bottom bar to AdvantageScope's hub. The first tab opens the stock AdvantageScope workspace. Plugin views fill the area above the bar. In windows with custom chrome, a draggable header displays the active view's title.
 
 Install this directory as `~/.aspl/plugins/aspl-workspace/`. In a consumer plugin's manifest, include `"aspl-workspace"` in `dependencies` and `"hub.html"` in `windows`. Retrieve the API with `window.aspl.use("aspl-workspace")` in the consumer's renderer.
 
