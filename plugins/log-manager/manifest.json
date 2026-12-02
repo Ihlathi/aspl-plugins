@@ -1,0 +1,10 @@
+{
+  "id": "log-manager",
+  "version": "0.1.0",
+  "name": "Log Manager",
+  "dependencies": ["aspl-workspace", "aspl-ssh"],
+  "main": "main.js",
+  "renderer": "renderer.js",
+  "styles": ["styles.css"],
+  "windows": ["hub.html"]
+}

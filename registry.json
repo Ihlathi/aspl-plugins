@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-01T21:50:14.870Z",
+  "updatedAt": "2026-12-01T23:45:28.794Z",
   "plugins": [
     {
       "id": "aspl-ssh",
@@ -13,6 +13,15 @@
       "name": "ASPL Workspace",
       "version": "0.1.0",
       "dependencies": []
+    },
+    {
+      "id": "log-manager",
+      "name": "Log Manager",
+      "version": "0.1.0",
+      "dependencies": [
+        "aspl-workspace",
+        "aspl-ssh"
+      ]
     }
   ]
 }
