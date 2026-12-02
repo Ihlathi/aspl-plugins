@@ -119,7 +119,9 @@ test("switching mounts once, toggles visibility, and keeps stock content in plac
   });
   api.registerView({ id: "two", title: "Two", render() {} });
   tabs.children[1].click();
-  const firstPanel = panels.children[0];
+  const [titlebar, firstPanel] = panels.children;
+  assert.equal(titlebar.className, "aspl-workspace__titlebar");
+  assert.equal(titlebar.textContent, "One");
   assert.equal(api.getActiveView(), "one");
   assert.equal(panels.hidden, false);
   assert.equal(firstPanel.hidden, false);
@@ -130,15 +132,18 @@ test("switching mounts once, toggles visibility, and keeps stock content in plac
   api.switchView("one");
   api.switchView("two");
   assert.equal(firstPanel.hidden, true);
-  assert.equal(panels.children[1].hidden, false);
+  assert.equal(titlebar.textContent, "Two");
+  assert.equal(panels.children[2].hidden, false);
   api.switchView("one");
-  assert.equal(panels.children[0], firstPanel);
+  assert.equal(titlebar.textContent, "One");
+  assert.equal(panels.children[1], firstPanel);
   assert.equal(firstPanel.textContent, "persistent");
-  assert.equal(panels.children[1].hidden, true);
+  assert.equal(panels.children[2].hidden, true);
   tabs.children[0].click();
 
   assert.equal(api.getActiveView(), stockId);
   assert.equal(panels.hidden, true);
+  assert.equal(titlebar.textContent, "");
   assert.equal(document.body.children[0], stock);
   assert.deepEqual(calls, ["render", "show", "hide", "show", "hide"]);
 });
@@ -190,14 +195,14 @@ test("unregistering the active view returns to stock and disposes its panel", ()
     onHide: () => calls.push("hide")
   });
   api.switchView("active");
-  panels.children[0].focus();
+  panels.children[1].focus();
   unregister();
   unregister();
 
   assert.deepEqual(calls, ["hide", "cleanup"]);
   assert.equal(api.getActiveView(), stockId);
   assert.equal(panels.hidden, true);
-  assert.equal(panels.children.length, 0);
+  assert.equal(panels.children.length, 1);
   assert.equal(document.activeElement, tabs.children[0]);
 
   const unregisterLazy = api.registerView({
@@ -228,7 +233,7 @@ test("callback failures do not stop other views or status items", () => {
   api.registerView({ id: "healthy", title: "Healthy", render() {} });
   tabs.children[1].click();
   assert.equal(api.getActiveView(), "healthy");
-  assert.equal(panels.children.length, 1);
+  assert.equal(panels.children.length, 2);
   assert.equal(errors.length, 5);
   assert.ok(errors.every((args) => args[0].startsWith("[aspl-workspace]")));
 });
@@ -253,8 +258,9 @@ test("switches and unregistration requested by callbacks finish in lifecycle ord
 
   assert.deepEqual(calls, ["render", "show", "hide", "cleanup", "next"]);
   assert.equal(api.getActiveView(), "next");
-  assert.equal(panels.children.length, 1);
-  assert.equal(panels.children[0].attributes.get("aria-label"), "Next");
+  assert.equal(panels.children.length, 2);
+  assert.equal(panels.children[0].textContent, "Next");
+  assert.equal(panels.children[1].attributes.get("aria-label"), "Next");
 });
 
 test("toasts use text and dismiss after the requested duration", () => {

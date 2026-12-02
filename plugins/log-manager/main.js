@@ -67,14 +67,14 @@ function storageFromDf(stdout) {
 }
 
 async function abortable(promise, signal) {
-  signal.throwIfAborted();
   let abort;
   const cancellation = new Promise((_, reject) => {
     abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
   });
   try {
-    return await Promise.race([promise, cancellation]);
+    return await Promise.race([cancellation, promise]);
   } finally {
     signal.removeEventListener("abort", abort);
   }
