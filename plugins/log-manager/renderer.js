@@ -705,7 +705,8 @@ function settingsDialog(confirmation) {
   form.append(editorHeading, fields, testRow, error, remove);
   layout.append(sidebar, form);
 
-  const notifications = element("div", "lm-settings-notifications");
+  const notifications = element("div", "aspl-workspace__toasts lm-settings-notifications");
+  notifications.setAttribute("popover", "manual");
   notifications.setAttribute("aria-live", "polite");
   dialog.append(top, layout, notifications);
 
@@ -727,6 +728,7 @@ function settingsDialog(confirmation) {
 
   function clearNotification() {
     clearTimeout(notificationTimer);
+    notifications.hidePopover?.();
     notifications.replaceChildren();
   }
 
@@ -956,12 +958,16 @@ function settingsDialog(confirmation) {
       testStatus.dataset.level = "error";
       testResults.set(selected, "offline");
       const detail = "SSH connection failed · " + message(err);
-      record(detail, "error");
-      // Workspace toasts are outside the dialog's top layer.
-      const toast = element("div", "aspl-workspace__toast", detail);
-      toast.dataset.level = "error";
-      notifications.replaceChildren(toast);
-      notificationTimer = setTimeout(clearNotification, 4000);
+      const canShowPopover = typeof notifications.showPopover === "function";
+      record(detail, "error", !canShowPopover);
+      if (canShowPopover) {
+        // Lift the workspace-positioned toast above the modal's backdrop.
+        const toast = element("div", "aspl-workspace__toast", detail);
+        toast.dataset.level = "error";
+        notifications.replaceChildren(toast);
+        notifications.showPopover();
+        notificationTimer = setTimeout(clearNotification, 4000);
+      }
     } finally {
       if (id === testRequest) {
         test.disabled = saving;

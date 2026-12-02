@@ -13,6 +13,7 @@
 }
 
 .lm-root {
+  --lm-titlebar-height: var(--aspl-workspace-titlebar-height, var(--aspl-workspace-top, 0px));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -436,9 +437,9 @@
 
 .lm-root :is(.lm-settings, .lm-confirmation)[open] {
   position: fixed;
-  inset: 0;
+  inset: var(--lm-titlebar-height) 0 0;
   width: min(760px, calc(100% - 32px));
-  max-height: calc(100% - 32px);
+  max-height: calc(100% - var(--lm-titlebar-height) - 32px);
   margin: auto;
   padding: 0;
   overflow: auto;
@@ -446,6 +447,7 @@
   border-radius: 8px;
   background: var(--lm-surface);
   color: var(--lm-text);
+  -webkit-app-region: no-drag;
 }
 
 .lm-settings::backdrop,
@@ -456,7 +458,7 @@
 .lm-root .lm-settings[open] {
   display: flex;
   flex-direction: column;
-  height: min(620px, calc(100% - 32px));
+  height: min(620px, calc(100% - var(--lm-titlebar-height) - 32px));
   overflow: hidden;
 }
 
@@ -575,6 +577,10 @@
   font-size: 15px;
 }
 
+.lm-settings-actions button {
+  -webkit-app-region: no-drag;
+}
+
 .lm-settings-fields {
   display: grid;
   gap: 9px;
@@ -633,10 +639,17 @@
 }
 
 .lm-settings-notifications {
-  position: absolute;
-  inset: auto 12px 12px auto;
-  width: min(320px, calc(100% - 24px));
-  pointer-events: none;
+  top: auto;
+  left: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.lm-settings-notifications:not(:popover-open) {
+  display: none;
 }
 
 .lm-test-status {
