@@ -456,12 +456,15 @@
 .lm-root .lm-settings[open] {
   display: flex;
   flex-direction: column;
+  height: min(620px, calc(100% - 32px));
   overflow: hidden;
 }
 
 .lm-settings-layout {
   display: grid;
+  flex: 1;
   grid-template-columns: 190px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   overflow: hidden;
 }
@@ -534,17 +537,22 @@
 .lm-root .lm-new-profile {
   align-self: stretch;
   flex: none;
+  padding-inline: 6px;
+  text-align: start;
 }
 
 .lm-settings-editor {
   display: grid;
   align-content: start;
+  grid-auto-rows: max-content;
+  min-height: 0;
   gap: 12px;
   overflow: auto;
   padding: 14px 16px;
 }
 
 .lm-settings-header,
+.lm-settings-actions,
 .lm-settings-footer,
 .lm-field-row,
 .lm-checkbox {
@@ -608,15 +616,27 @@
   justify-content: flex-end;
 }
 
-.lm-settings-footer .lm-delete-profile {
-  margin-inline-end: auto;
+.lm-settings-editor .lm-delete-profile {
+  justify-self: start;
 }
 
 .lm-test-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.lm-test-row button {
+  flex: none;
+}
+
+.lm-settings-notifications {
+  position: absolute;
+  inset: auto 12px 12px auto;
+  width: min(320px, calc(100% - 24px));
+  pointer-events: none;
 }
 
 .lm-test-status {

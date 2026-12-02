@@ -204,13 +204,10 @@ function updateProfileSelector() {
     empty.disabled = true;
     choices.push(empty);
   }
-  const group = element("optgroup");
-  group.label = "Profiles";
   const add = element("option", "", "+ New Profile…");
   add.value = "__new_profile__";
   add.dataset.newProfile = "true";
-  group.append(add);
-  ui.profiles.replaceChildren(...choices, group);
+  ui.profiles.replaceChildren(...choices, element("hr"), add);
   ui.profiles.value = config.activeProfileId ?? "";
   renderContent();
 }
@@ -677,8 +674,13 @@ function settingsDialog(confirmation) {
   const title = element("h2", "", "Log Manager Settings");
   title.id = "lm-settings-title";
   dialog.setAttribute("aria-labelledby", title.id);
-  const close = button("Close", () => dialog.close());
-  top.append(title, close);
+  const actions = element("div", "lm-settings-actions");
+  const cancel = button("Cancel", () => dialog.close());
+  const submit = element("button", "lm-primary", "Save Profile");
+  submit.type = "submit";
+  submit.setAttribute("form", "lm-settings-form");
+  actions.append(cancel, submit);
+  top.append(title, actions);
 
   const layout = element("div", "lm-settings-layout");
   const sidebar = element("aside", "lm-settings-sidebar");
@@ -688,6 +690,7 @@ function settingsDialog(confirmation) {
   sidebar.append(element("h3", "", "Profiles"), profileList, newProfile);
 
   const form = element("form", "lm-settings-editor");
+  form.id = "lm-settings-form";
   const editorHeading = element("h3", "lm-editor-heading");
   const fields = element("div", "lm-settings-fields");
   const error = element("p", "lm-settings-error");
@@ -698,15 +701,13 @@ function settingsDialog(confirmation) {
   const testStatus = element("span", "lm-test-status");
   testStatus.setAttribute("role", "status");
   testRow.append(test, testStatus);
-  const footer = element("div", "lm-settings-footer");
   const remove = button("Delete Profile", askToDeleteProfile, "lm-delete-profile");
-  const cancel = button("Cancel", () => dialog.close());
-  const submit = element("button", "lm-primary", "Save Profile");
-  submit.type = "submit";
-  footer.append(remove, cancel, submit);
-  form.append(editorHeading, fields, testRow, error, footer);
+  form.append(editorHeading, fields, testRow, error, remove);
   layout.append(sidebar, form);
-  dialog.append(top, layout);
+
+  const notifications = element("div", "lm-settings-notifications");
+  notifications.setAttribute("aria-live", "polite");
+  dialog.append(top, layout, notifications);
 
   let draft;
   let saveInput;
@@ -714,6 +715,7 @@ function settingsDialog(confirmation) {
   let editing = false;
   let saving = false;
   let testRequest = 0;
+  let notificationTimer;
   let pathRequest = 0;
   let dots = new Map();
   const testResults = new Map();
@@ -723,8 +725,14 @@ function settingsDialog(confirmation) {
     error.hidden = false;
   }
 
+  function clearNotification() {
+    clearTimeout(notificationTimer);
+    notifications.replaceChildren();
+  }
+
   function resetTest() {
     testRequest++;
+    clearNotification();
     test.disabled = saving;
     testStatus.textContent = "";
     delete testStatus.dataset.level;
@@ -894,7 +902,8 @@ function settingsDialog(confirmation) {
     editing = isEditing;
     resetTest();
     drawSidebar();
-    drawFields().focus();
+    form.scrollTop = 0;
+    drawFields().focus({ preventScroll: true });
     if (draft.useDefaultSavePath) void updateDefaultPath();
   }
 
@@ -932,6 +941,7 @@ function settingsDialog(confirmation) {
     const id = ++testRequest;
     const selected = draft.id;
     test.disabled = true;
+    clearNotification();
     testStatus.textContent = "Testing SSH connection…";
     delete testStatus.dataset.level;
     try {
@@ -942,9 +952,16 @@ function settingsDialog(confirmation) {
       testResults.set(selected, "online");
     } catch (err) {
       if (id !== testRequest || !dialog.open) return;
-      testStatus.textContent = message(err);
+      testStatus.textContent = "Connection failed";
       testStatus.dataset.level = "error";
       testResults.set(selected, "offline");
+      const detail = "SSH connection failed · " + message(err);
+      record(detail, "error");
+      // Workspace toasts are outside the dialog's top layer.
+      const toast = element("div", "aspl-workspace__toast", detail);
+      toast.dataset.level = "error";
+      notifications.replaceChildren(toast);
+      notificationTimer = setTimeout(clearNotification, 4000);
     } finally {
       if (id === testRequest) {
         test.disabled = saving;
@@ -953,16 +970,18 @@ function settingsDialog(confirmation) {
     }
   }
 
-  async function persist(next) {
+  async function persist(next, deletedId) {
     if (saving) return;
     saving = true;
     error.hidden = true;
     resetTest();
     form.inert = sidebar.inert = true;
-    close.disabled = true;
+    cancel.disabled = submit.disabled = true;
+    let deleted = false;
     try {
       await invoke("save-config", next, expected);
-      dialog.close();
+      if (deletedId) deleted = true;
+      else dialog.close();
       receiveStatus(await invoke("get-status"));
       await refreshConfig();
     } catch (err) {
@@ -971,7 +990,15 @@ function settingsDialog(confirmation) {
     } finally {
       saving = false;
       form.inert = sidebar.inert = false;
-      close.disabled = test.disabled = false;
+      cancel.disabled = submit.disabled = test.disabled = false;
+    }
+
+    if (deleted && dialog.open && configReady()) {
+      testResults.delete(deletedId);
+      expected = revision();
+      const remaining = activeProfile();
+      if (remaining) startEdit(remaining);
+      else startNew("custom");
     }
   }
 
@@ -985,10 +1012,11 @@ function settingsDialog(confirmation) {
       "This removes the profile settings. Its local and remote log files are kept.", () => {
         const profiles = config.profiles.filter(({ id }) => id !== profile.id);
         const activeProfileId = config.activeProfileId === profile.id ? profiles[0]?.id ?? null : config.activeProfileId;
-        return persist({ profiles, activeProfileId });
+        return persist({ profiles, activeProfileId }, profile.id);
       });
   }
 
+  dialog.addEventListener("close", clearNotification);
   dialog.addEventListener("cancel", (event) => {
     if (saving) event.preventDefault();
   });
